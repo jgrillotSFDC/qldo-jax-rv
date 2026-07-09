@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<GlobalValueSet xmlns="http://soap.sforce.com/2006/04/metadata">
+    <customValue>
+        <fullName>Inquiry</fullName>
+        <default>false</default>
+        <label>Inquiry</label>
+    </customValue>
+    <customValue>
+        <fullName>Estimating</fullName>
+        <default>false</default>
+        <label>Estimating</label>
+    </customValue>
+    <customValue>
+        <fullName>Backlog</fullName>
+        <default>false</default>
+        <label>Backlog</label>
+    </customValue>
+    <customValue>
+        <fullName>In-Progress</fullName>
+        <default>false</default>
+        <label>In-Progress</label>
+    </customValue>
+    <customValue>
+        <fullName>Hold</fullName>
+        <default>false</default>
+        <label>Hold</label>
+    </customValue>
+    <customValue>
+        <fullName>Complete</fullName>
+        <default>false</default>
+        <label>Complete</label>
+    </customValue>
+    <description>Work Status for orders and tasks</description>
+    <masterLabel>Work Status</masterLabel>
+    <sorted>false</sorted>
+</GlobalValueSet>

@@ -17,6 +17,7 @@
     <relationshipLabel>Rigs (Manufacturer)</relationshipLabel>
     <relationshipName>Productions</relationshipName>
     <required>false</required>
+    <trackFeedHistory>false</trackFeedHistory>
     <trackTrending>false</trackTrending>
     <type>Lookup</type>
 </CustomField>
