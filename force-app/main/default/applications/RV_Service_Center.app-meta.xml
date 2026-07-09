@@ -57,6 +57,7 @@
     <navType>Standard</navType>
     <tabs>standard-Account</tabs>
     <tabs>standard-Contact</tabs>
+    <tabs>rv_Work_Order__c</tabs>
     <uiType>Lightning</uiType>
     <utilityBar>RV_Service_Center_UtilityBar</utilityBar>
 </CustomApplication>
