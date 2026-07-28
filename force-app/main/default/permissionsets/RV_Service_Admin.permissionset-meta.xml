@@ -243,6 +243,10 @@
         <recordType>rv_Work_Order__c.Restomod</recordType>
         <visible>true</visible>
     </recordTypeVisibilities>
+    <recordTypeVisibilities>
+        <recordType>rv_Work_Order__c.UpgradeInstall</recordType>
+        <visible>true</visible>
+    </recordTypeVisibilities>
     <tabSettings>
         <tab>rv_Work_Order__c</tab>
         <visibility>Visible</visibility>
