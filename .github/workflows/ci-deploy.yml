@@ -7,7 +7,7 @@ on:
       - "develop"
 
 jobs:
-  ci-deploy:
+  feature-deploy:
     runs-on: ubuntu-latest
     environment: CI
 
@@ -44,6 +44,9 @@ jobs:
             --set-default
           rm -f ./sfdx_auth_url.txt
 
+      - name: Verify authenticated org
+        run: sf org list --all
+
       - name: Build delta package
         id: delta-package
         run: |
@@ -79,6 +82,33 @@ jobs:
           echo "manifest_path=$manifest_path" >> "$GITHUB_OUTPUT"
           echo "source_dir=$source_dir" >> "$GITHUB_OUTPUT"
           echo "post_destructive_path=$post_destructive_path" >> "$GITHUB_OUTPUT"
+      - name: Build Apex test class list
+        id: apex-tests
+        if: vars.TEST_LEVEL == 'RunSpecifiedTests'
+        run: |
+          if [ "${{ steps.delta-package.outputs.has_delta }}" != "true" ]; then
+            echo "No delta changes to validate."
+            echo "has_tests=false" >> "$GITHUB_OUTPUT"
+            echo "test_classes=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          mapfile -t test_files < <(find "${{ steps.delta-package.outputs.source_dir }}" -type f -name '*TEST*.cls' | sort)
+
+          if [ "${#test_files[@]}" -eq 0 ]; then
+            echo "No Apex test classes matching '*TEST*.cls' were found in ${{ steps.delta-package.outputs.source_dir }}."
+            echo "has_tests=false" >> "$GITHUB_OUTPUT"
+            echo "test_classes=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          test_classes=$(printf '%s\n' "${test_files[@]}" \
+            | sed -E 's|.*/([^/]+)\.cls$|\1|' \
+            | paste -sd, -)
+
+          echo "Found Apex test classes: $test_classes"
+          echo "has_tests=true" >> "$GITHUB_OUTPUT"
+          echo "test_classes=$test_classes" >> "$GITHUB_OUTPUT"
 
       - name: Deploy build
         run: |
@@ -87,4 +117,23 @@ jobs:
             exit 0
           fi
 
-          sf project deploy start --target-org sandbox --manifest "${{ steps.delta-package.outputs.manifest_path }}" --test-level "${{ vars.TEST_LEVEL }}" --wait 60
+          deploy_cmd=(sf project deploy start --target-org sandbox --manifest "${{ steps.delta-package.outputs.manifest_path }}")
+
+          if [ -n "${{ steps.delta-package.outputs.post_destructive_path }}" ]; then
+            deploy_cmd+=(--post-destructive-changes "${{ steps.delta-package.outputs.post_destructive_path }}")
+          fi
+
+          if [ "${{ vars.TEST_LEVEL }}" = "RunSpecifiedTests" ]; then
+            if [ "${{ steps.apex-tests.outputs.has_tests }}" = "true" ]; then
+              deploy_cmd+=(--test-level RunSpecifiedTests --tests "${{ steps.apex-tests.outputs.test_classes }}")
+            else
+              echo "::warning::TEST_LEVEL is RunSpecifiedTests but no test classes were found in the delta. Falling back to RunLocalTests."
+              deploy_cmd+=(--test-level RunLocalTests)
+            fi
+          else
+            deploy_cmd+=(--test-level "${{ vars.TEST_LEVEL }}")
+          fi
+
+          deploy_cmd+=(--wait 60)
+
+          "${deploy_cmd[@]}"
