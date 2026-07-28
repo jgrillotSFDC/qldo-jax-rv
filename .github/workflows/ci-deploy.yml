@@ -110,13 +110,66 @@ jobs:
           echo "has_tests=true" >> "$GITHUB_OUTPUT"
           echo "test_classes=$test_classes" >> "$GITHUB_OUTPUT"
 
-      - name: Deploy build
+      - name: Resolve validation job ID
+        id: quick-deploy
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "${{ steps.delta-package.outputs.has_delta }}" != "true" ]; then
-            echo "Skipping validation because there are no delta changes."
+          # For a PR merge the HEAD commit has two parents:
+          #   $1 = previous tip of develop, $2 = PR head SHA
+          # A direct push has only one parent, so we fall back to a full deploy.
+          PARENTS=$(git log --pretty=%P -n 1 "$GITHUB_SHA")
+          PARENT_COUNT=$(echo "$PARENTS" | wc -w)
+
+          if [ "$PARENT_COUNT" -lt 2 ]; then
+            echo "Not a merge commit — skipping quick deploy."
+            echo "job_id=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
+          PR_HEAD_SHA=$(echo "$PARENTS" | awk '{print $2}')
+          echo "PR head SHA: $PR_HEAD_SHA"
+
+          ARTIFACT_ID=$(gh api \
+            "repos/${{ github.repository }}/actions/artifacts?per_page=100" \
+            --jq ".artifacts[] | select(.name == \"validation-job-id-${PR_HEAD_SHA}\" and .expired == false) | .id" \
+            | head -1)
+
+          if [ -z "$ARTIFACT_ID" ]; then
+            echo "No validation artifact found for head SHA ${PR_HEAD_SHA} — performing full deployment."
+            echo "job_id=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Found artifact ID: $ARTIFACT_ID"
+          gh api "repos/${{ github.repository }}/actions/artifacts/${ARTIFACT_ID}/zip" \
+            --output artifact.zip
+          mkdir -p artifact-dir
+          unzip -q artifact.zip -d artifact-dir
+          JOB_ID=$(cat artifact-dir/validation-job-id.txt | tr -d '[:space:]')
+
+          echo "Validation Job ID: $JOB_ID"
+          echo "job_id=$JOB_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy build
+        run: |
+          VALIDATION_JOB_ID="${{ steps.quick-deploy.outputs.job_id }}"
+
+          if [ -n "$VALIDATION_JOB_ID" ]; then
+            echo "Running quick deploy for previously validated job: $VALIDATION_JOB_ID"
+            sf project deploy quick \
+              --job-id "$VALIDATION_JOB_ID" \
+              --target-org sandbox \
+              --wait 60
+            exit 0
+          fi
+
+          if [ "${{ steps.delta-package.outputs.has_delta }}" != "true" ]; then
+            echo "Skipping deployment because there are no delta changes."
+            exit 0
+          fi
+
+          echo "No validation job ID found — performing full deployment."
           deploy_cmd=(sf project deploy start --target-org sandbox --manifest "${{ steps.delta-package.outputs.manifest_path }}")
 
           if [ -n "${{ steps.delta-package.outputs.post_destructive_path }}" ]; then

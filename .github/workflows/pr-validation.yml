@@ -123,6 +123,7 @@ jobs:
           sf code-analyzer run --workspace "${{ steps.delta-package.outputs.source_dir }}" --config-file code-analyzer.yml --severity-threshold 2
 
       - name: Validate build
+        id: validate-build
         run: |
           if [ "${{ steps.delta-package.outputs.has_delta }}" != "true" ]; then
             echo "Skipping validation because there are no delta changes."
@@ -146,4 +147,28 @@ jobs:
             deploy_cmd+=(--test-level "${{ vars.TEST_LEVEL }}")
           fi
 
-          "${deploy_cmd[@]}"
+          # Capture JSON output so we can extract the Salesforce deployment Job ID
+          # for use by the post-merge quick deploy job.
+          deploy_cmd+=(--json)
+          validation_json=$("${deploy_cmd[@]}")
+          validate_exit=$?
+          echo "$validation_json" | jq '.' 2>/dev/null || echo "$validation_json"
+          if [ $validate_exit -ne 0 ]; then
+            exit $validate_exit
+          fi
+
+          job_id=$(echo "$validation_json" | jq -r '.result.id // empty')
+          if [ -n "$job_id" ]; then
+            echo "Captured validation Job ID: $job_id"
+            echo "$job_id" > validation-job-id.txt
+            echo "job_id=$job_id" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload validation job ID for quick deploy
+        if: steps.validate-build.outputs.job_id != ''
+        uses: actions/upload-artifact@v4
+        with:
+          # Keyed by PR head SHA so the deploy job can retrieve it unambiguously.
+          name: validation-job-id-${{ github.event.pull_request.head.sha }}
+          path: validation-job-id.txt
+          retention-days: 10
