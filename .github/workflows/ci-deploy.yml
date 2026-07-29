@@ -17,16 +17,8 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
       - name: Install Salesforce CLI
         run: npm install --global @salesforce/cli
-
-      - name: Install sfdx-git-delta plugin
-        run: echo 'y' | sf plugins install sfdx-git-delta
 
       - name: Authenticate to sandbox org (SFDX URL)
         env:
@@ -36,7 +28,6 @@ jobs:
             echo "Missing required secret: SFDX_URL"
             exit 1
           fi
-
           echo "$SFDX_URL" > ./sfdx_auth_url.txt
           sf org login sfdx-url \
             --sfdx-url-file ./sfdx_auth_url.txt \
@@ -47,9 +38,70 @@ jobs:
       - name: Verify authenticated org
         run: sf org list --all
 
-      - name: Build delta package
-        id: delta-package
+      - name: Deploy
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          # ── Helper: append test-level flags to a command array ─────────────
+          # Usage: add_test_args <array_name> <source_dir>
+          add_test_args() {
+            local -n _cmd="$1"
+            local src_dir="$2"
+            if [ "${{ vars.TEST_LEVEL }}" = "RunSpecifiedTests" ]; then
+              mapfile -t test_files < <(find "$src_dir" -type f -name '*TEST*.cls' | sort)
+              if [ "${#test_files[@]}" -gt 0 ]; then
+                local test_classes
+                test_classes=$(printf '%s\n' "${test_files[@]}" \
+                  | sed -E 's|.*/([^/]+)\.cls$|\1|' \
+                  | paste -sd, -)
+                _cmd+=(--test-level RunSpecifiedTests --tests "$test_classes")
+              else
+                echo "::warning::TEST_LEVEL is RunSpecifiedTests but no test classes found in ${src_dir}. Falling back to RunLocalTests."
+                _cmd+=(--test-level RunLocalTests)
+              fi
+            else
+              _cmd+=(--test-level "${{ vars.TEST_LEVEL }}")
+            fi
+          }
+
+          # ── 1. Try quick deploy ─────────────────────────────────────────────
+          PARENTS=$(git log --pretty=%P -n 1 "$GITHUB_SHA")
+          PARENT_COUNT=$(echo "$PARENTS" | wc -w)
+
+          if [ "$PARENT_COUNT" -ge 2 ]; then
+            PR_HEAD_SHA=$(echo "$PARENTS" | awk '{print $2}')
+            echo "PR head SHA: $PR_HEAD_SHA"
+
+            ARTIFACT_ID=$(gh api \
+              "repos/${{ github.repository }}/actions/artifacts?per_page=100" \
+              --jq ".artifacts[] | select(.name == \"validation-job-id-${PR_HEAD_SHA}\" and .expired == false) | .id" \
+              | head -1)
+
+            if [ -n "$ARTIFACT_ID" ]; then
+              gh api "repos/${{ github.repository }}/actions/artifacts/${ARTIFACT_ID}/zip" > artifact.zip
+              mkdir -p artifact-dir
+              unzip -q artifact.zip -d artifact-dir
+              JOB_ID=$(tr -d '[:space:]' < artifact-dir/validation-job-id.txt)
+
+              echo "Attempting quick deploy for validated job: $JOB_ID"
+              if sf project deploy quick \
+                  --job-id "$JOB_ID" \
+                  --target-org sandbox \
+                  --wait 60; then
+                echo "Quick deploy succeeded."
+                exit 0
+              fi
+              echo "Quick deploy failed — falling back to delta deploy."
+            else
+              echo "No validation artifact found for SHA ${PR_HEAD_SHA} — proceeding to delta deploy."
+            fi
+          else
+            echo "Not a merge commit — proceeding to delta deploy."
+          fi
+
+          # ── 2. Install plugin and try delta deploy ──────────────────────────
+          echo 'y' | sf plugins install sfdx-git-delta
+
           mkdir -p delta/force-app
           sf sgd source delta \
             --from "HEAD" \
@@ -63,130 +115,35 @@ jobs:
           post_destructive_path="delta/destructiveChanges/destructiveChanges.xml"
 
           has_delta=false
-
           if [ -f "$manifest_path" ] && grep -q "<types>" "$manifest_path"; then
             has_delta=true
           fi
-
           if [ -f "$post_destructive_path" ] && grep -q "<types>" "$post_destructive_path"; then
             has_delta=true
           else
             post_destructive_path=""
           fi
 
-          if [ "$has_delta" != "true" ]; then
-            echo "No metadata changes detected in delta package."
-          fi
+          if [ "$has_delta" = "true" ]; then
+            delta_cmd=(sf project deploy start --target-org sandbox --manifest "$manifest_path")
+            [ -n "$post_destructive_path" ] && delta_cmd+=(--post-destructive-changes "$post_destructive_path")
+            add_test_args delta_cmd "$source_dir"
+            delta_cmd+=(--wait 60)
 
-          echo "has_delta=$has_delta" >> "$GITHUB_OUTPUT"
-          echo "manifest_path=$manifest_path" >> "$GITHUB_OUTPUT"
-          echo "source_dir=$source_dir" >> "$GITHUB_OUTPUT"
-          echo "post_destructive_path=$post_destructive_path" >> "$GITHUB_OUTPUT"
-      - name: Build Apex test class list
-        id: apex-tests
-        if: vars.TEST_LEVEL == 'RunSpecifiedTests'
-        run: |
-          if [ "${{ steps.delta-package.outputs.has_delta }}" != "true" ]; then
-            echo "No delta changes to validate."
-            echo "has_tests=false" >> "$GITHUB_OUTPUT"
-            echo "test_classes=" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          mapfile -t test_files < <(find "${{ steps.delta-package.outputs.source_dir }}" -type f -name '*TEST*.cls' | sort)
-
-          if [ "${#test_files[@]}" -eq 0 ]; then
-            echo "No Apex test classes matching '*TEST*.cls' were found in ${{ steps.delta-package.outputs.source_dir }}."
-            echo "has_tests=false" >> "$GITHUB_OUTPUT"
-            echo "test_classes=" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          test_classes=$(printf '%s\n' "${test_files[@]}" \
-            | sed -E 's|.*/([^/]+)\.cls$|\1|' \
-            | paste -sd, -)
-
-          echo "Found Apex test classes: $test_classes"
-          echo "has_tests=true" >> "$GITHUB_OUTPUT"
-          echo "test_classes=$test_classes" >> "$GITHUB_OUTPUT"
-
-      - name: Resolve validation job ID
-        id: quick-deploy
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # For a PR merge the HEAD commit has two parents:
-          #   $1 = previous tip of develop, $2 = PR head SHA
-          # A direct push has only one parent, so we fall back to a full deploy.
-          PARENTS=$(git log --pretty=%P -n 1 "$GITHUB_SHA")
-          PARENT_COUNT=$(echo "$PARENTS" | wc -w)
-
-          if [ "$PARENT_COUNT" -lt 2 ]; then
-            echo "Not a merge commit — skipping quick deploy."
-            echo "job_id=" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          PR_HEAD_SHA=$(echo "$PARENTS" | awk '{print $2}')
-          echo "PR head SHA: $PR_HEAD_SHA"
-
-          ARTIFACT_ID=$(gh api \
-            "repos/${{ github.repository }}/actions/artifacts?per_page=100" \
-            --jq ".artifacts[] | select(.name == \"validation-job-id-${PR_HEAD_SHA}\" and .expired == false) | .id" \
-            | head -1)
-
-          if [ -z "$ARTIFACT_ID" ]; then
-            echo "No validation artifact found for head SHA ${PR_HEAD_SHA} — performing full deployment."
-            echo "job_id=" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          echo "Found artifact ID: $ARTIFACT_ID"
-          gh api "repos/${{ github.repository }}/actions/artifacts/${ARTIFACT_ID}/zip" \
-            > artifact.zip
-          mkdir -p artifact-dir
-          unzip -q artifact.zip -d artifact-dir
-          JOB_ID=$(cat artifact-dir/validation-job-id.txt | tr -d '[:space:]')
-
-          echo "Validation Job ID: $JOB_ID"
-          echo "job_id=$JOB_ID" >> "$GITHUB_OUTPUT"
-
-      - name: Deploy build
-        run: |
-          VALIDATION_JOB_ID="${{ steps.quick-deploy.outputs.job_id }}"
-
-          if [ -n "$VALIDATION_JOB_ID" ]; then
-            echo "Running quick deploy for previously validated job: $VALIDATION_JOB_ID"
-            sf project deploy quick \
-              --job-id "$VALIDATION_JOB_ID" \
-              --target-org sandbox \
-              --wait 60
-            exit 0
-          fi
-
-          if [ "${{ steps.delta-package.outputs.has_delta }}" != "true" ]; then
-            echo "Skipping deployment because there are no delta changes."
-            exit 0
-          fi
-
-          echo "No validation job ID found — performing full deployment."
-          deploy_cmd=(sf project deploy start --target-org sandbox --manifest "${{ steps.delta-package.outputs.manifest_path }}")
-
-          if [ -n "${{ steps.delta-package.outputs.post_destructive_path }}" ]; then
-            deploy_cmd+=(--post-destructive-changes "${{ steps.delta-package.outputs.post_destructive_path }}")
-          fi
-
-          if [ "${{ vars.TEST_LEVEL }}" = "RunSpecifiedTests" ]; then
-            if [ "${{ steps.apex-tests.outputs.has_tests }}" = "true" ]; then
-              deploy_cmd+=(--test-level RunSpecifiedTests --tests "${{ steps.apex-tests.outputs.test_classes }}")
-            else
-              echo "::warning::TEST_LEVEL is RunSpecifiedTests but no test classes were found in the delta. Falling back to RunLocalTests."
-              deploy_cmd+=(--test-level RunLocalTests)
+            echo "Attempting delta deploy..."
+            if "${delta_cmd[@]}"; then
+              echo "Delta deploy succeeded."
+              exit 0
             fi
+            echo "Delta deploy failed — falling back to full deploy."
           else
-            deploy_cmd+=(--test-level "${{ vars.TEST_LEVEL }}")
+            echo "No delta changes detected — proceeding with full deploy."
           fi
 
-          deploy_cmd+=(--wait 60)
+          # ── 3. Full deploy fallback ─────────────────────────────────────────
+          echo "Performing full deployment of force-app..."
+          full_cmd=(sf project deploy start --target-org sandbox --source-dir force-app)
+          add_test_args full_cmd "force-app"
+          full_cmd+=(--wait 60)
 
-          "${deploy_cmd[@]}"
+          "${full_cmd[@]}"
