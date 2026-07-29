@@ -1,7 +1,11 @@
 {
   "orgName": "jgrillot company",
-  "edition": "Developer",
-  "features": ["EnableSetPasswordInApi"],
+  "edition": "Enterprise",
+  "features": [
+    "PersonAccounts",
+    "EnableSetPasswordInApi",
+    "StateAndCountryPicklist"
+  ],
   "settings": {
     "lightningExperienceSettings": {
       "enableS1DesktopEnabled": true
