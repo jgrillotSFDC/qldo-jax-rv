@@ -1,0 +1,157 @@
+name: feature-release_pr-validation
+
+on:
+  pull_request:
+    branches:
+      - "release/*"
+
+jobs:
+  pr-validation:
+    runs-on: ubuntu-latest
+    environment: CI
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Salesforce CLI
+        run: npm install --global @salesforce/cli
+
+      - name: Install sfdx-git-delta plugin
+        run: echo 'y' | sf plugins install sfdx-git-delta
+
+      - name: Authenticate to sandbox org (SFDX URL)
+        env:
+          SFDX_URL: ${{ secrets.SFDX_URL }}
+        run: |
+          if [ -z "$SFDX_URL" ]; then
+            echo "Missing required secret: SFDX_URL"
+            exit 1
+          fi
+
+          echo "$SFDX_URL" > ./sfdx_auth_url.txt
+          sf org login sfdx-url \
+            --sfdx-url-file ./sfdx_auth_url.txt \
+            --alias sandbox \
+            --set-default
+          rm -f ./sfdx_auth_url.txt
+
+      - name: Verify authenticated org
+        run: sf org list --all
+
+      - name: Build delta package
+        id: delta-package
+        run: |
+          mkdir -p delta/force-app
+          sf sgd source delta \
+            --from "${{ github.event.pull_request.base.sha }}" \
+            --to "${{ github.event.pull_request.head.sha }}" \
+            --output-dir delta \
+            --source-dir force-app \
+            --generate-delta
+
+          manifest_path="delta/package/package.xml"
+          source_dir="delta/force-app"
+          post_destructive_path="delta/destructiveChanges/destructiveChanges.xml"
+
+          has_delta=false
+
+          if [ -f "$manifest_path" ] && grep -q "<types>" "$manifest_path"; then
+            has_delta=true
+          fi
+
+          if [ -f "$post_destructive_path" ] && grep -q "<types>" "$post_destructive_path"; then
+            has_delta=true
+          else
+            post_destructive_path=""
+          fi
+
+          if [ "$has_delta" != "true" ]; then
+            echo "No metadata changes detected in delta package."
+          fi
+
+          echo "has_delta=$has_delta" >> "$GITHUB_OUTPUT"
+          echo "manifest_path=$manifest_path" >> "$GITHUB_OUTPUT"
+          echo "source_dir=$source_dir" >> "$GITHUB_OUTPUT"
+          echo "post_destructive_path=$post_destructive_path" >> "$GITHUB_OUTPUT"
+
+      - name: Build Apex test class list
+        id: apex-tests
+        if: vars.TEST_LEVEL == 'RunSpecifiedTests'
+        run: |
+          if [ "${{ steps.delta-package.outputs.has_delta }}" != "true" ]; then
+            echo "No delta changes to validate."
+            echo "has_tests=false" >> "$GITHUB_OUTPUT"
+            echo "test_classes=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          mapfile -t test_files < <(find "${{ steps.delta-package.outputs.source_dir }}" -type f -name '*TEST*.cls' | sort)
+
+          if [ "${#test_files[@]}" -eq 0 ]; then
+            echo "No Apex test classes matching '*TEST*.cls' were found in ${{ steps.delta-package.outputs.source_dir }}."
+            echo "has_tests=false" >> "$GITHUB_OUTPUT"
+            echo "test_classes=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          test_classes=$(printf '%s\n' "${test_files[@]}" \
+            | sed -E 's|.*/([^/]+)\.cls$|\1|' \
+            | paste -sd, -)
+
+          echo "Found Apex test classes: $test_classes"
+          echo "has_tests=true" >> "$GITHUB_OUTPUT"
+          echo "test_classes=$test_classes" >> "$GITHUB_OUTPUT"
+
+      - name: Validate build
+        id: validate-build
+        run: |
+          if [ "${{ steps.delta-package.outputs.has_delta }}" != "true" ]; then
+            echo "Skipping validation because there are no delta changes."
+            exit 0
+          fi
+
+          deploy_cmd=(sf project deploy start --dry-run --target-org sandbox --manifest "${{ steps.delta-package.outputs.manifest_path }}")
+
+          if [ -n "${{ steps.delta-package.outputs.post_destructive_path }}" ]; then
+            deploy_cmd+=(--post-destructive-changes "${{ steps.delta-package.outputs.post_destructive_path }}")
+          fi
+
+          if [ "${{ vars.TEST_LEVEL }}" = "RunSpecifiedTests" ]; then
+            if [ "${{ steps.apex-tests.outputs.has_tests }}" = "true" ]; then
+              deploy_cmd+=(--test-level RunSpecifiedTests --tests "${{ steps.apex-tests.outputs.test_classes }}")
+            else
+              echo "::warning::TEST_LEVEL is RunSpecifiedTests but no test classes were found in the delta. Falling back to RunLocalTests."
+              deploy_cmd+=(--test-level RunLocalTests)
+            fi
+          else
+            deploy_cmd+=(--test-level "${{ vars.TEST_LEVEL }}")
+          fi
+
+          # Capture JSON output so we can extract the Salesforce deployment Job ID
+          # for use by the post-merge quick deploy job.
+          deploy_cmd+=(--json)
+          validation_json=$("${deploy_cmd[@]}")
+          validate_exit=$?
+          echo "$validation_json" | jq '.' 2>/dev/null || echo "$validation_json"
+          if [ $validate_exit -ne 0 ]; then
+            exit $validate_exit
+          fi
+
+          job_id=$(echo "$validation_json" | jq -r '.result.id // empty')
+          if [ -n "$job_id" ]; then
+            echo "Captured validation Job ID: $job_id"
+            echo "$job_id" > validation-job-id.txt
+            echo "job_id=$job_id" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload validation job ID for quick deploy
+        if: steps.validate-build.outputs.job_id != ''
+        uses: actions/upload-artifact@v4
+        with:
+          # Keyed by PR head SHA so the deploy job can retrieve it unambiguously.
+          name: validation-job-id-${{ github.event.pull_request.head.sha }}
+          path: validation-job-id.txt
+          retention-days: 10
