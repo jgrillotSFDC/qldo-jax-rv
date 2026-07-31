@@ -1,0 +1,227 @@
+name: release-deliver
+
+on:
+  push:
+    branches:
+      - "main"
+
+jobs:
+  prod-deploy:
+    runs-on: ubuntu-latest
+    environment: PROD
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Salesforce CLI
+        run: npm install --global @salesforce/cli
+
+      - name: Install sfdx-git-delta plugin
+        run: echo 'y' | sf plugins install sfdx-git-delta
+
+      - name: Authenticate to sandbox org (SFDX URL)
+        env:
+          SFDX_URL: ${{ secrets.SFDX_URL }}
+        run: |
+          if [ -z "$SFDX_URL" ]; then
+            echo "Missing required secret: SFDX_URL"
+            exit 1
+          fi
+
+          echo "$SFDX_URL" > ./sfdx_auth_url.txt
+          sf org login sfdx-url \
+            --sfdx-url-file ./sfdx_auth_url.txt \
+            --alias sandbox \
+            --set-default
+          rm -f ./sfdx_auth_url.txt
+
+      - name: Verify authenticated org
+        run: sf org list --all
+
+      - name: Build delta package
+        id: delta-package
+        run: |
+          mkdir -p delta/force-app
+          sf sgd source delta \
+            --from "HEAD" \
+            --to "HEAD~1" \
+            --output-dir delta \
+            --source-dir force-app \
+            --generate-delta
+
+          manifest_path="delta/package/package.xml"
+          source_dir="delta/force-app"
+          post_destructive_path="delta/destructiveChanges/destructiveChanges.xml"
+
+          has_delta=false
+
+          if [ -f "$manifest_path" ] && grep -q "<types>" "$manifest_path"; then
+            has_delta=true
+          fi
+
+          if [ -f "$post_destructive_path" ] && grep -q "<types>" "$post_destructive_path"; then
+            has_delta=true
+          else
+            post_destructive_path=""
+          fi
+
+          if [ "$has_delta" != "true" ]; then
+            echo "No metadata changes detected in delta package."
+          fi
+
+          echo "has_delta=$has_delta" >> "$GITHUB_OUTPUT"
+          echo "manifest_path=$manifest_path" >> "$GITHUB_OUTPUT"
+          echo "source_dir=$source_dir" >> "$GITHUB_OUTPUT"
+          echo "post_destructive_path=$post_destructive_path" >> "$GITHUB_OUTPUT"
+      - name: Build Apex test class list
+        id: apex-tests
+        if: vars.TEST_LEVEL == 'RunSpecifiedTests'
+        run: |
+          if [ "${{ steps.delta-package.outputs.has_delta }}" != "true" ]; then
+            echo "No delta changes to validate."
+            echo "has_tests=false" >> "$GITHUB_OUTPUT"
+            echo "test_classes=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          mapfile -t test_files < <(find "${{ steps.delta-package.outputs.source_dir }}" -type f -name '*TEST*.cls' | sort)
+
+          if [ "${#test_files[@]}" -eq 0 ]; then
+            echo "No Apex test classes matching '*TEST*.cls' were found in ${{ steps.delta-package.outputs.source_dir }}."
+            echo "has_tests=false" >> "$GITHUB_OUTPUT"
+            echo "test_classes=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          test_classes=$(printf '%s\n' "${test_files[@]}" \
+            | sed -E 's|.*/([^/]+)\.cls$|\1|' \
+            | paste -sd, -)
+
+          echo "Found Apex test classes: $test_classes"
+          echo "has_tests=true" >> "$GITHUB_OUTPUT"
+          echo "test_classes=$test_classes" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy build
+        run: |
+          if [ "${{ steps.delta-package.outputs.has_delta }}" != "true" ]; then
+            echo "Skipping validation because there are no delta changes."
+            exit 0
+          fi
+
+          deploy_cmd=(sf project deploy start --target-org sandbox --manifest "${{ steps.delta-package.outputs.manifest_path }}")
+
+          if [ -n "${{ steps.delta-package.outputs.post_destructive_path }}" ]; then
+            deploy_cmd+=(--post-destructive-changes "${{ steps.delta-package.outputs.post_destructive_path }}")
+          fi
+
+          if [ "${{ vars.TEST_LEVEL }}" = "RunSpecifiedTests" ]; then
+            if [ "${{ steps.apex-tests.outputs.has_tests }}" = "true" ]; then
+              deploy_cmd+=(--test-level RunSpecifiedTests --tests "${{ steps.apex-tests.outputs.test_classes }}")
+            else
+              echo "::warning::TEST_LEVEL is RunSpecifiedTests but no test classes were found in the delta. Falling back to RunLocalTests."
+              deploy_cmd+=(--test-level RunLocalTests)
+            fi
+          else
+            deploy_cmd+=(--test-level "${{ vars.TEST_LEVEL }}")
+          fi
+
+          deploy_cmd+=(--wait 60)
+
+          "${deploy_cmd[@]}"
+
+  github-release:
+    runs-on: ubuntu-latest
+    needs: prod-deploy
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release version from merged branch
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The release number comes from the merged branch name: release/<version>
+          branch=$(gh api "repos/${{ github.repository }}/commits/${GITHUB_SHA}/pulls" \
+            --jq '.[0].head.ref' 2>/dev/null || true)
+
+          if [ -z "$branch" ] || [ "$branch" = "null" ]; then
+            subject=$(git log -1 --pretty=%s "$GITHUB_SHA")
+            branch=$(printf '%s' "$subject" | sed -nE 's|.*Merge pull request #[0-9]+ from [^/]+/(.+)$|\1|p')
+            if [ -z "$branch" ]; then
+              branch=$(printf '%s' "$subject" | sed -nE "s|.*Merge branch '([^']+)'.*|\1|p")
+            fi
+          fi
+
+          echo "Merged branch: ${branch:-<unknown>}"
+
+          case "$branch" in
+            release/?*)
+              version="${branch#release/}"
+              echo "is_release=true" >> "$GITHUB_OUTPUT"
+              echo "version=$version" >> "$GITHUB_OUTPUT"
+              echo "Release version: $version"
+              ;;
+            *)
+              echo "Not a release branch merge — skipping GitHub release."
+              echo "is_release=false" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+      - name: Build release notes from merge commits
+        id: notes
+        if: steps.version.outputs.is_release == 'true'
+        run: |
+          parents=$(git log -1 --pretty=%P "$GITHUB_SHA")
+          parent_count=$(echo "$parents" | wc -w)
+
+          if [ "$parent_count" -ge 2 ]; then
+            # Everything the release branch brought into main
+            range="$(echo "$parents" | awk '{print $1}')..$(echo "$parents" | awk '{print $2}')"
+          else
+            previous_tag=$(git describe --tags --abbrev=0 "${GITHUB_SHA}^" 2>/dev/null || true)
+            if [ -n "$previous_tag" ]; then
+              range="${previous_tag}..${GITHUB_SHA}"
+            else
+              range="$GITHUB_SHA"
+            fi
+          fi
+
+          echo "Collecting merge commits for range: $range"
+
+          git log --merges --first-parent --pretty=format:'- %s%n%b' $range > notes.md
+
+          if [ ! -s notes.md ]; then
+            echo "No merge commits found — falling back to all commit messages."
+            git log --pretty=format:'- %s' $range > notes.md
+          fi
+
+          if [ ! -s notes.md ]; then
+            echo "- No changes recorded for this release." > notes.md
+          fi
+
+          cat notes.md
+
+      - name: Create GitHub release
+        if: steps.version.outputs.is_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "Release $VERSION already exists — skipping."
+            exit 0
+          fi
+
+          gh release create "$VERSION" \
+            --title "$VERSION" \
+            --target "$GITHUB_SHA" \
+            --notes-file notes.md
