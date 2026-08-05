@@ -18,7 +18,7 @@ public without sharing class RVWorkOrderTriggerHandler {
     }
 
     if (!workOrderTasks.isEmpty()) {
-      insert workOrderTasks;
+      Database.insert(workOrderTasks, AccessLevel.USER_MODE);
     }
   }
 }
