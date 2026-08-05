@@ -157,6 +157,11 @@
     </fieldPermissions>
     <fieldPermissions>
         <editable>true</editable>
+        <field>rv_Work_Order_Task__c.Type__c</field>
+        <readable>true</readable>
+    </fieldPermissions>
+    <fieldPermissions>
+        <editable>true</editable>
         <field>rv_Work_Order__c.Cause__c</field>
         <readable>true</readable>
     </fieldPermissions>
