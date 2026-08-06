@@ -20,6 +20,7 @@ jobs:
         run: npm install --global @salesforce/cli
 
       - name: Install sfdx-git-delta plugin
+        if: vars.BUILD_TYPE == 'delta'
         run: echo 'y' | sf plugins install sfdx-git-delta
 
       - name: Authenticate to sandbox org (SFDX URL)
@@ -43,6 +44,7 @@ jobs:
 
       - name: Build delta package
         id: delta-package
+        if: vars.BUILD_TYPE == 'delta'
         run: |
           mkdir -p delta/force-app
           sf sgd source delta \
@@ -80,17 +82,22 @@ jobs:
         id: apex-tests
         if: vars.TEST_LEVEL == 'RunSpecifiedTests'
         run: |
-          if [ "${{ steps.delta-package.outputs.has_delta }}" != "true" ]; then
-            echo "No delta changes to validate."
-            echo "has_tests=false" >> "$GITHUB_OUTPUT"
-            echo "test_classes=" >> "$GITHUB_OUTPUT"
-            exit 0
+          if [ "${{ vars.BUILD_TYPE }}" = "full" ]; then
+            source_dir="force-app"
+          else
+            if [ "${{ steps.delta-package.outputs.has_delta }}" != "true" ]; then
+              echo "No delta changes to validate."
+              echo "has_tests=false" >> "$GITHUB_OUTPUT"
+              echo "test_classes=" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            source_dir="${{ steps.delta-package.outputs.source_dir }}"
           fi
 
-          mapfile -t test_files < <(find "${{ steps.delta-package.outputs.source_dir }}" -type f -name '*TEST*.cls' | sort)
+          mapfile -t test_files < <(find "$source_dir" -type f -name '*TEST*.cls' | sort)
 
           if [ "${#test_files[@]}" -eq 0 ]; then
-            echo "No Apex test classes matching '*TEST*.cls' were found in ${{ steps.delta-package.outputs.source_dir }}."
+            echo "No Apex test classes matching '*TEST*.cls' were found in $source_dir."
             echo "has_tests=false" >> "$GITHUB_OUTPUT"
             echo "test_classes=" >> "$GITHUB_OUTPUT"
             exit 0
@@ -106,22 +113,26 @@ jobs:
 
       - name: Deploy build
         run: |
-          if [ "${{ steps.delta-package.outputs.has_delta }}" != "true" ]; then
-            echo "Skipping validation because there are no delta changes."
-            exit 0
-          fi
+          if [ "${{ vars.BUILD_TYPE }}" = "full" ]; then
+            deploy_cmd=(sf project deploy start --target-org sandbox --source-dir force-app)
+          else
+            if [ "${{ steps.delta-package.outputs.has_delta }}" != "true" ]; then
+              echo "Skipping validation because there are no delta changes."
+              exit 0
+            fi
 
-          deploy_cmd=(sf project deploy start --target-org sandbox --manifest "${{ steps.delta-package.outputs.manifest_path }}")
+            deploy_cmd=(sf project deploy start --target-org sandbox --manifest "${{ steps.delta-package.outputs.manifest_path }}")
 
-          if [ -n "${{ steps.delta-package.outputs.post_destructive_path }}" ]; then
-            deploy_cmd+=(--post-destructive-changes "${{ steps.delta-package.outputs.post_destructive_path }}")
+            if [ -n "${{ steps.delta-package.outputs.post_destructive_path }}" ]; then
+              deploy_cmd+=(--post-destructive-changes "${{ steps.delta-package.outputs.post_destructive_path }}")
+            fi
           fi
 
           if [ "${{ vars.TEST_LEVEL }}" = "RunSpecifiedTests" ]; then
             if [ "${{ steps.apex-tests.outputs.has_tests }}" = "true" ]; then
               deploy_cmd+=(--test-level RunSpecifiedTests --tests "${{ steps.apex-tests.outputs.test_classes }}")
             else
-              echo "::warning::TEST_LEVEL is RunSpecifiedTests but no test classes were found in the delta. Falling back to RunLocalTests."
+              echo "::warning::TEST_LEVEL is RunSpecifiedTests but no test classes were found. Falling back to RunLocalTests."
               deploy_cmd+=(--test-level RunLocalTests)
             fi
           else
