@@ -111,7 +111,7 @@ jobs:
             exit 0
           fi
 
-          deploy_cmd=(sf project deploy start --target-org sandbox --manifest "${{ steps.delta-package.outputs.manifest_path }}")
+          deploy_cmd=(sf project deploy start --target-org sandbox --ignore-conflicts --manifest "${{ steps.delta-package.outputs.manifest_path }}")
 
           if [ -n "${{ steps.delta-package.outputs.post_destructive_path }}" ]; then
             deploy_cmd+=(--post-destructive-changes "${{ steps.delta-package.outputs.post_destructive_path }}")
